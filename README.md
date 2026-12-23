@@ -37,8 +37,9 @@ cargo run --example bench          # the table above, and more
 ```
 
 The tests run random transfers, some with corrupted accounts, through all three programs. Results and
-balances must match p-token. The only exceptions are states no real mint or multisig can reach, which
-Blood refuses: an overflowing balance and a multisig listing more than 11 signers.
+balances must match p-token. The only exceptions are states no real account can reach, which Blood
+refuses: an overflowing balance, wrapped SOL without the SOL to back it, and a multisig listing more
+than 11 signers.
 
 ## Demo
 
