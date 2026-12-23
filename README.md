@@ -7,8 +7,11 @@ Solana's token transfer, written in [Blood](https://blood-lang.org).
 | Ordinary transfer | 4645 | 76 | **75** |
 | Wrapped SOL | 4736 | 83 | 86 |
 | By a delegate | 4752 | 81 | 81 |
-| To the same account | 4375 | 125 | 304 |
-| 2-of-3 multisig | 5869 | 349 | 684 |
+| Authority with 80 bytes of data | 4645 | 76 | 122 |
+| With an unused extra account | 4826 | 143 | 289 |
+| To the same account | 4375 | 125 | 283 |
+| 2-of-3 multisig | 5869 | 349 | 617 |
+| 2-of-3 multisig, 60 extra accounts | 25969 | 3689 | 4997 |
 
 Compute units, lower is better. All three programs get identical input in the same VM.
 
@@ -21,7 +24,8 @@ Compute units, lower is better. All three programs get identical input in the sa
   read accounts in place instead of unpacking them.
 - **This program does less than p-token.** It has only `Transfer`; p-token is the whole token
   program. Treat 75 against 76 as a tie.
-- **The rare cases are slower** because they favour short code over speed.
+- **It only ties for a transfer signed by a plain wallet.** Other layouts, such as a program's vault as
+  the authority, take a more general path that is slower than p-token's.
 - **It checks for balance overflow**, as SPL Token does. p-token skips that check, which is safe for
   any real mint because the supply fits in 64 bits.
 
@@ -29,7 +33,7 @@ Compute units, lower is better. All three programs get identical input in the sa
 
 Blood can't target Solana, so [`sbf/build.py`](sbf/build.py) takes the LLVM IR that Blood emits for
 64-bit Linux, removes Blood's host runtime, and compiles the rest with Solana's LLVM. The build stops
-if the program needs anything Solana lacks.
+if the program calls anything Solana lacks, keeps global state or overflows a stack frame.
 
 | File | What it holds |
 |---|---|
@@ -39,19 +43,22 @@ if the program needs anything Solana lacks.
 
 ## Build and test
 
-You need Blood 0.0.19, LLVM 22 (`brew install llvm@22`), Solana platform-tools v1.57 and Rust.
+You need Blood 0.0.19 on your `PATH` (or `BLOOD` set to it), LLVM 22 (`brew install llvm@22`), Solana platform-tools v1.57 and Rust.
 
 ```sh
 python3 sbf/build.py                   # writes build/blood_token.so
 cd tests
 cargo test                             # edge cases and 20,000 random transfers
-CASES=2000000 cargo test random        # about a minute
+CASES=2000000 cargo test random        # under a minute
 cargo run --example bench              # the table above
 ```
 
 The tests run each transfer through all three programs and compare the result and every account.
-Blood must always match p-token. It may differ from SPL Token only when moving zero tokens, where
-SPL Token rewrites both accounts and p-token doesn't.
+Every random case must match p-token. SPL Token may differ in two ways, as p-token does: it rewrites
+both accounts even when moving zero tokens, and it doesn't recognise Token-2022 multisigs.
+
+Blood and p-token differ only on states a real mint or multisig can't reach: an overflowing balance,
+wrapped SOL with too few lamports, and a multisig listing more than 11 signers.
 
 ## Reference programs
 

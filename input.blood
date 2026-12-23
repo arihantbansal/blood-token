@@ -17,6 +17,10 @@ const TRAILER_LEN: u64 = 10248
 @derive(Copy, Eq)
 pub struct Account { priv at: u64 }
 
+/// The address of one slot in the account list: an account, or a repeat of an earlier one.
+@derive(Copy)
+pub struct Slot { priv at: u64 }
+
 /// The address of a 32-byte public key.
 @derive(Copy)
 pub struct Key { priv at: u64 }
@@ -51,6 +55,16 @@ pub fn Key.same(a: Key, b: Key) -> bool needs { std.Unsafe } {
         && load_u64(a.at + 8) == load_u64(b.at + 8)
         && load_u64(a.at + 16) == load_u64(b.at + 16)
         && load_u64(a.at + 24) == load_u64(b.at + 24)
+}
+
+/// Compares with a known key, given as four little-endian words.
+@inline(always)
+@overflow(wrap)
+pub fn Key.is(a: Key, words: [u64; 4]) -> bool needs { std.Unsafe } {
+    load_u64(a.at) == words[0]
+        && load_u64(a.at + 8) == words[1]
+        && load_u64(a.at + 16) == words[2]
+        && load_u64(a.at + 24) == words[3]
 }
 
 @inline(always)
@@ -92,52 +106,54 @@ pub fn Account.set_word(a: Account, offset: u64, value: u64) needs { std.Unsafe 
 @overflow(wrap)
 pub fn Account.key_at(a: Account, offset: u64) -> Key { Key { at: a.at + HEADER_LEN + offset } }
 
-/// Where the entry after the one at `at` starts.
 @inline(always)
 @overflow(wrap)
-priv fn after(at: u64) -> u64 needs { std.Unsafe } {
-    if load_u8(at) == NOT_REPEATED {
-        at + HEADER_LEN + TRAILER_LEN + ((load_u64(at + 80) + 7) & 0xffff_ffff_ffff_fff8)
+priv fn align8(n: u64) -> u64 { (n + 7) & 0xffff_ffff_ffff_fff8 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Slot.next(s: Slot) -> Slot needs { std.Unsafe } {
+    if load_u8(s.at) == NOT_REPEATED {
+        Slot { at: s.at + HEADER_LEN + TRAILER_LEN + align8(load_u64(s.at + 80)) }
     } else {
-        at + 8
+        Slot { at: s.at + 8 }
     }
 }
 
-/// Where entry number `index` starts. One past the last account is the instruction.
-@inline(never)
-@overflow(wrap)
-priv fn entry(input: u64, index: u64) -> u64 needs { std.Unsafe } {
-    let at = input + FIRST_ACCOUNT
-    for _ in 0..index { at = after(at) }
-    at
+/// The account in this slot. The runtime points a repeat at the first copy, never at another repeat.
+@inline(always)
+pub fn Slot.account(s: Slot, input: u64) -> Account needs { std.Unsafe } {
+    let mark = load_u8(s.at)
+    if mark == NOT_REPEATED { Account { at: s.at } } else { Account { at: slot(input, mark.to_u64()).at } }
 }
 
-/// Account number `index`, which must be below `account_count`. Walks from the start each time, so
-/// it needs no table; the common layout never calls it.
+/// Slot number `index`. One past the last account is the instruction.
 @inline(never)
-pub fn account(input: u64, index: u64) -> Account needs { std.Unsafe } {
-    let at = entry(input, index)
-    let mark = load_u8(at)
-    // The runtime points a repeat at the first copy, never at another repeat.
-    if mark == NOT_REPEATED { Account { at: at } } else { Account { at: entry(input, mark.to_u64()) } }
+@overflow(wrap)
+pub fn slot(input: u64, index: u64) -> Slot needs { std.Unsafe } {
+    let s = Slot { at: input + FIRST_ACCOUNT }
+    for _ in 0..index { s = s.next() }
+    s
 }
 
 @inline(always)
 pub fn account_count(input: u64) -> u64 needs { std.Unsafe } { load_u64(input) }
 
-/// The layout of nearly every transfer: two token accounts and a wallet, none repeated. Every
-/// address is then a fixed distance from `input`.
+/// The layout of nearly every transfer: two token accounts and an authority, none repeated. All
+/// but the instruction, which follows the authority's data, are a fixed distance from `input`.
 const COMMON_DESTINATION: u64 = 0x2910
 const COMMON_AUTHORITY: u64 = 0x5218
 const COMMON_INSTRUCTION: u64 = 0x7a78
 
-/// Solana's input buffer starts at 0x4_0000_0000. Knowing it is below this lets the compiler
-/// prove that fixed offsets from it are never null, and drop those checks.
+/// Limits far above any real input (it starts at 0x4_0000_0000 and account data stops at 10 MiB).
+/// With them, the compiler can prove that common-layout addresses are never null and drop the
+/// checks.
 const HIGHEST_INPUT: u64 = 0xff_ffff_ffff
+pub const LONGEST_DATA: u64 = 0xffff_ffff
 
 @inline(always)
 @overflow(wrap)
-pub fn is_common_layout(input: u64, token_len: u64) -> bool needs { std.Unsafe } {
+pub fn is_common_layout(input: u64, token_len: u64, longest_authority: u64) -> bool needs { std.Unsafe } {
     if input > HIGHEST_INPUT { return false }
     let destination = input + COMMON_DESTINATION
     let authority = input + COMMON_AUTHORITY
@@ -146,7 +162,7 @@ pub fn is_common_layout(input: u64, token_len: u64) -> bool needs { std.Unsafe }
         && load_u8(destination) == NOT_REPEATED
         && load_u64(destination + 80) == token_len
         && load_u8(authority) == NOT_REPEATED
-        && load_u64(authority + 80) == 0
+        && load_u64(authority + 80) <= longest_authority
 }
 
 /// The accounts once `is_common_layout` holds.
@@ -163,18 +179,23 @@ pub fn common_accounts(input: u64) -> Accounts {
 /// The instruction once `is_common_layout` holds.
 @inline(always)
 @overflow(wrap)
-pub fn common_instruction(input: u64) -> Instruction needs { std.Unsafe } {
-    read_instruction(input + COMMON_INSTRUCTION)
+pub fn common_instruction(input: u64, authority_len: u64) -> Instruction needs { std.Unsafe } {
+    read_instruction(input + COMMON_INSTRUCTION + align8(authority_len))
 }
 
 /// The first three accounts, in any layout that has them.
+@inline(always)
 pub fn any_accounts(input: u64) -> Accounts needs { std.Unsafe } {
-    Accounts { source: account(input, 0), destination: account(input, 1), authority: account(input, 2) }
+    let first = slot(input, 0)
+    let second = first.next()
+    let third = second.next()
+    Accounts { source: first.account(input), destination: second.account(input), authority: third.account(input) }
 }
 
 /// The instruction, after however many accounts there are.
+@inline(always)
 pub fn any_instruction(input: u64) -> Instruction needs { std.Unsafe } {
-    read_instruction(entry(input, account_count(input)))
+    read_instruction(slot(input, account_count(input)).at)
 }
 
 /// `amount` may run into the program address when `data_len` is short, so check that first.

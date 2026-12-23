@@ -21,7 +21,8 @@ SYSCALLS = {"abort"}
 
 def run(*args, **kwargs):
     done = subprocess.run([str(a) for a in args], capture_output=True, text=True, stdin=subprocess.DEVNULL, **kwargs)
-    if done.returncode:
+    # Solana's clang reports a too-large stack frame as an error but still exits 0.
+    if done.returncode or re.search(r"\berror\b", done.stderr, flags=re.I):
         sys.exit(f"build failed: {' '.join(map(str, args))}\n{done.stdout}{done.stderr}")
     return done.stdout
 
@@ -86,16 +87,17 @@ def main():
     linked, retargeted, final = OUT / "linked.ll", OUT / "retargeted.ll", OUT / "blood_token.ll"
     run(llvm / "llvm-link", "-S", *shards, "-o", linked)
     retargeted.write_text(solana_ir(linked.read_text()))
-    passes = "internalize,globaldce,default<O3>,globaldce"
-    run(llvm / "opt", "-S", f"-passes={passes}", "-internalize-public-api-list=entrypoint", retargeted, "-o", final)
+    keep = "-internalize-public-api-list=entrypoint"
+    run(llvm / "opt", "-S", "-passes=internalize,globaldce", keep, retargeted, "-o", final)
+    for function in re.findall(r"^define .*?^}", final.read_text(), flags=re.M | re.S):
+        name = re.search(r'@("[^"]+"|[\w.$]+)', function)[1]
+        if "@__blood_rt_tls" in function and name != "entrypoint":
+            sys.exit(f"{name} uses Blood's thread state, which this build replaces with a constant zero")
+    run(llvm / "opt", "-S", "-passes=default<O3>,globaldce", final, "-o", final)
 
     ir = final.read_text()
     if not re.search(r"^define .*@entrypoint\(", ir, flags=re.M):
         sys.exit("no `entrypoint` in the output: is it exported and reachable from main?")
-    needed = set(re.findall(r'^declare .*@([\w.$"]+)\(', ir, flags=re.M))
-    unknown = {n for n in needed if not n.startswith("llvm.")} - SYSCALLS
-    if unknown:
-        sys.exit(f"the program still calls {sorted(unknown)}, which Solana does not provide")
     if state := re.findall(r"^(@\S+) = .*\bglobal\b", ir, flags=re.M):
         sys.exit(f"Solana programs cannot have writable globals: {state}")
     if " asm " in ir or "llvm.aarch64" in ir:
@@ -106,6 +108,12 @@ def main():
     # "generic" is SBPF version 0, the one mainnet's token program uses.
     run(solana / "clang", "--target=sbf-solana-solana", "-mcpu=generic", "-O3", "-fPIC", "-w", "-c", "-x", "ir", final, "-o", obj)
     run(solana / "ld.lld", "-z", "notext", "-shared", "--Bdynamic", "-s", ROOT / "sbf/program.ld", "--entry", "entrypoint", "-o", so, obj)
+    # Checked last because LLVM can still add calls, such as memcpy, while generating code.
+    symbols = run(solana / "llvm-readelf", "--dyn-syms", "--wide", so)
+    unknown = set(re.findall(r" UND (\S+)", symbols)) - SYSCALLS
+    if unknown:
+        so.unlink()
+        sys.exit(f"the program calls {sorted(unknown)}, which Solana does not provide")
     print(f"{so.relative_to(ROOT)}: {so.stat().st_size:,} bytes")
 
 

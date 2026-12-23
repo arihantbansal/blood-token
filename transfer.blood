@@ -22,6 +22,9 @@ const MULTISIG_LEN: u64 = 355
 const MAX_SIGNERS: u64 = 11
 const MULTISIG_KEYS: u64 = 3
 
+/// TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb. Its multisigs may own token accounts here too.
+const TOKEN_2022: [u64; 4] = [0xde8f_75ee_e1f6_dd06, 0xdacd_6ce4_bc5d_4218, 0x270d_b983_4dfc_1ab6, 0xfc8b_a1d8_28f9_bdfe]
+
 @derive(Copy, Eq)
 pub enum Fault {
     InsufficientFunds
@@ -78,8 +81,10 @@ priv fn check_multisig(input: u64, multisig: Account) needs { std.Unsafe } fails
     let listed = std.num.min(multisig.byte(1).to_u64(), MAX_SIGNERS)
     let found: u64 = 0
     let matched: u64 = 0
-    for i in 3..account_count(input) {
-        let signer = account(input, i)
+    let next = slot(input, 3)
+    for _ in 3..account_count(input) {
+        let signer = next.account(input)
+        next = next.next()
         for k in 0..listed {
             let bit: u64 = 1 << k
             if matched & bit == 0 && signer.key().same(multisig.key_at(MULTISIG_KEYS + k * 32)) {
@@ -96,18 +101,30 @@ priv fn check_multisig(input: u64, multisig: Account) needs { std.Unsafe } fails
 priv fn check_authority(input: u64, authority: Account, expected: Key, program: Key)
     needs { std.Unsafe } fails { Fault } {
     if !authority.key().same(expected) { fail .OwnerMismatch }
-    if authority.data_len() == MULTISIG_LEN && authority.owner().same(program) {
+    if authority.data_len() == MULTISIG_LEN && (authority.owner().same(program) || authority.owner().is(TOKEN_2022)) {
         return check_multisig(input, authority)?
     }
     if !authority.is_signer() { fail .MissingSignature }
 }
 
+/// A wallet has no data, so every address in this path is fixed. The other layouts are kept out of
+/// line because sharing registers with them slows it down.
 @inline(always)
 pub fn process(input: u64) needs { std.Unsafe } fails { Fault } {
-    if !is_common_layout(input, TOKEN_LEN) { return process_any(input)? }
-    let ix = common_instruction(input)
+    if !is_common_layout(input, TOKEN_LEN, 0) { return process_with_data(input)? }
+    let ix = common_instruction(input, 0)
     check_instruction(ix)?
     transfer(input, common_accounts(input), ix)?
+}
+
+/// The authority is an account with data, such as a program's vault or a multisig.
+@inline(never)
+priv fn process_with_data(input: u64) needs { std.Unsafe } fails { Fault } {
+    if !is_common_layout(input, TOKEN_LEN, LONGEST_DATA) { return process_any(input)? }
+    let accounts = common_accounts(input)
+    let ix = common_instruction(input, accounts.authority.data_len())
+    check_instruction(ix)?
+    transfer(input, accounts, ix)?
 }
 
 @inline(never)
@@ -123,7 +140,7 @@ priv fn check_instruction(ix: Instruction) fails { Fault } {
     if ix.data_len < 9 || ix.tag != TRANSFER { fail .InvalidInstruction }
 }
 
-/// Compiled twice: for the common layout, where addresses are constants, and for any other.
+/// Inlined into each caller, so the common layouts get code with fixed addresses.
 @inline(always)
 priv fn transfer(input: u64, accounts: Accounts, ix: Instruction) needs { std.Unsafe } fails { Fault } {
     let source = accounts.source
@@ -150,7 +167,7 @@ priv fn transfer(input: u64, accounts: Accounts, ix: Instruction) needs { std.Un
     }
 
     if to_self || amount == 0 {
-        // Nothing is written, so the runtime won't check that this program owns the accounts.
+        // No balance is written, so the runtime won't check that this program owns the accounts.
         if !source.owner().same(ix.program) || !destination.owner().same(ix.program) { fail .IncorrectProgram }
         return
     }

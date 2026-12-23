@@ -7,6 +7,7 @@ use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
 
 pub const TOKEN_PROGRAM: Pubkey = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+pub const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 pub const RENT: u64 = 2_039_280;
 
 pub const BLOOD: &str = "../build/blood_token.so";

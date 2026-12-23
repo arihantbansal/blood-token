@@ -67,14 +67,27 @@ fn multisig_needs_enough_signatures() {
     assert_eq!(agree(&one.with_signer(key(42), true)).result, Ok(()));
 }
 
-/// Impossible with a real mint, whose supply fits in 64 bits. p-token doesn't check it, so this
-/// compares with the original program only.
+/// p-token honours these too; the original program treats them as ordinary wallets.
+#[test]
+fn token_2022_multisig_needs_enough_signatures() {
+    let mut case = Case::new(&Token::new(key(MULTISIG), 10), &tokens(0), key(MULTISIG), 1);
+    case.accounts[2].1 = multisig(2, &[key(40), key(41)]);
+    case.accounts[2].1.owner = TOKEN_2022;
+    let both = case.clone().with_signer(key(40), true).with_signer(key(41), true);
+    for (case, expected) in [(case, Err(MissingRequiredSignature)), (both, Ok(()))] {
+        assert_eq!(case.run(&load(BLOOD)).result, expected);
+        assert_eq!(case.run(&load(P_TOKEN)).result, expected);
+    }
+}
+
+/// Impossible with a real mint, whose supply fits in 64 bits, so p-token leaves the check out.
 #[test]
 fn refuses_to_overflow_a_balance() {
     let case = Case::new(&tokens(10), &tokens(u64::MAX - 5), key(OWNER), 6);
     let blood = case.run(&load(BLOOD));
     assert_eq!(blood.result, Err(Custom(14)));
-    assert_eq!(blood.result, case.run(&load(SPL_TOKEN)).result);
+    assert_eq!(case.run(&load(SPL_TOKEN)).result, Err(Custom(14)));
+    assert_eq!(case.run(&load(P_TOKEN)).result, Ok(()));
 }
 
 #[test]
@@ -101,13 +114,18 @@ impl Random {
         self.below(n) == 0
     }
 
+    /// Mostly tiny, sometimes differing only in the high bits. Two never add up past 64 bits.
+    fn amount(&mut self) -> u64 {
+        self.below(6) + if self.one_in(6) { [1 << 32, 1 << 62][self.below(2) as usize] } else { 0 }
+    }
+
     fn token(&mut self) -> Token {
         let owner = if self.one_in(3) { MULTISIG } else { OWNER + self.below(2) as u8 };
         Token {
             mint: key(if self.one_in(12) { 2 } else { 1 }),
             owner: key(owner),
-            amount: self.below(6),
-            delegate: self.one_in(2).then(|| (key([21, 22, MULTISIG][self.below(3) as usize]), self.below(6))),
+            amount: self.amount(),
+            delegate: self.one_in(2).then(|| (key([21, 22, MULTISIG][self.below(3) as usize]), self.amount())),
             state: if self.one_in(8) { self.below(4) as u8 } else { 1 },
             native: self.one_in(4),
         }
@@ -124,7 +142,7 @@ impl Random {
             1..=3 => source.delegate.map_or(source.owner, |(delegate, _)| delegate),
             _ => source.owner,
         };
-        let mut case = Case::new(&source, &destination, authority, self.below(6));
+        let mut case = Case::new(&source, &destination, authority, self.amount());
         if authority == key(10) || authority == key(11) {
             case.accounts.truncate(2);
         } else if authority == key(MULTISIG) && !self.one_in(10) {
@@ -133,17 +151,25 @@ impl Random {
             if self.one_in(10) {
                 case.accounts[2].1.data[2] = self.below(3) as u8;
             }
-            if self.one_in(10) {
-                case.accounts[2].1.owner = Default::default();
+            if self.one_in(5) {
+                case.accounts[2].1.owner = [Default::default(), TOKEN_2022][self.below(2) as usize];
             }
         } else if self.one_in(6) {
             case.accounts[2].1.data = vec![7; self.below(400) as usize];
         }
         case.metas[2].is_signer = !self.one_in(6);
-        for _ in 0..self.below(5) {
+        for _ in 0..self.below(12) {
             let signer = key(if self.one_in(8) { 10 } else { 40 + self.below(4) as u8 });
             let signed = !self.one_in(8);
             case = case.with_signer(signer, signed);
+        }
+        // Keys that match except for one byte: in the mint, owner, delegate or a multisig's list.
+        if self.one_in(8) {
+            let account = self.below(case.accounts.len().min(3) as u64) as usize;
+            let start = [0, 32, 76][self.below(3) as usize] + self.below(32) as usize;
+            if let Some(byte) = case.accounts[account].1.data.get_mut(start) {
+                *byte ^= 1;
+            }
         }
         if self.one_in(8) {
             case.metas[1] = case.metas[0].clone();
@@ -191,10 +217,13 @@ fn random_transfers_match_both_references() {
                         let (p_token, spl_token) = (case.run(&p_token), case.run(&spl_token));
                         assert_eq!(ours.result, p_token.result, "seed {seed}: result\n{case:#?}");
                         assert_eq!(ours.accounts, p_token.accounts, "seed {seed}: accounts\n{case:#?}");
-                        // The original rewrites both accounts even when nothing moves, so moving
-                        // zero can fail there on accounts the newer programs never write.
                         if ours.result != spl_token.result {
-                            assert_eq!(case.data[1..9], [0; 8], "seed {seed}: SPL Token gave {:?}\n{case:#?}", spl_token.result);
+                            // The original rewrites both accounts even when nothing moves, so moving
+                            // zero can fail there on accounts the newer programs never write. It also
+                            // doesn't know Token-2022's multisigs.
+                            let moves_nothing = case.data[1..9] == [0; 8];
+                            let token_2022 = case.accounts.get(2).is_some_and(|(_, a)| a.owner == TOKEN_2022);
+                            assert!(moves_nothing || token_2022, "seed {seed}: SPL Token gave {:?}\n{case:#?}", spl_token.result);
                         } else {
                             assert_eq!(ours.accounts, spl_token.accounts, "seed {seed}: accounts\n{case:#?}");
                         }
