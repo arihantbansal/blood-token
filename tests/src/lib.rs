@@ -11,7 +11,7 @@ pub const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EP
 pub const RENT: u64 = 2_039_280;
 
 pub const BLOOD: &str = "../build/blood_token.so";
-pub const P_TOKEN: &str = "../reference/p_token_mainnet.so";
+pub const P_TOKEN: &str = "../reference/p_token_1.0.0.so";
 pub const SPL_TOKEN: &str = "../reference/spl_token_3.5.0.so";
 
 /// Loads a program at the real token program's address, so all three see identical input.
