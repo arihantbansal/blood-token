@@ -78,7 +78,8 @@ priv fn check_multisig(input: u64, multisig: Account) needs { std.Unsafe } fails
     if multisig.byte(2) > 1 { fail .InvalidAccountData }
     if multisig.byte(2) == 0 { fail .Uninitialized }
     let required = multisig.byte(0).to_u64()
-    let listed = std.num.min(multisig.byte(1).to_u64(), MAX_SIGNERS)
+    let listed = multisig.byte(1).to_u64()
+    if listed > MAX_SIGNERS { fail .InvalidAccountData }
     let found: u64 = 0
     let matched: u64 = 0
     let next = slot(input, 3)

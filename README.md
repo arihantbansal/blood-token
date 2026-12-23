@@ -10,8 +10,8 @@ Solana's token transfer, written in [Blood](https://blood-lang.org).
 | Authority with 80 bytes of data | 4645 | 76 | 122 |
 | With an unused extra account | 4826 | 143 | 289 |
 | To the same account | 4375 | 125 | 283 |
-| 2-of-3 multisig | 5869 | 349 | 617 |
-| 2-of-3 multisig, 60 extra accounts | 25969 | 3689 | 4997 |
+| 2-of-3 multisig | 5869 | 349 | 616 |
+| 2-of-3 multisig, 60 extra accounts | 25969 | 3689 | 4996 |
 
 Compute units, lower is better. All three programs get identical input in the same VM.
 
@@ -54,11 +54,27 @@ cargo run --example bench              # the table above
 ```
 
 The tests run each transfer through all three programs and compare the result and every account.
-Every random case must match p-token. SPL Token may differ in two ways, as p-token does: it rewrites
-both accounts even when moving zero tokens, and it doesn't recognise Token-2022 multisigs.
+Every random case must match p-token, including cases with a corrupted byte in an account. SPL Token
+may differ, as it does from p-token: it rewrites both accounts even when moving zero tokens, doesn't
+recognise Token-2022 multisigs, and rejects some corrupt fields that p-token ignores.
 
-Blood and p-token differ only on states a real mint or multisig can't reach: an overflowing balance,
-wrapped SOL with too few lamports, and a multisig listing more than 11 signers.
+Blood is stricter than p-token on three states a real mint or multisig can't reach: it refuses an
+overflowing balance, wrapped SOL with too few lamports, and a multisig listing more than 11 signers.
+
+## See it on a mainnet fork
+
+[`demo/demo.ts`](demo/demo.ts) forks mainnet with [Surfpool](https://github.com/txtx/surfpool),
+replaces the token program's code at its real address, then moves USDC and tries to steal some.
+[Watch the video](demo/demo.mp4), or build the program and run it:
+
+```sh
+cd demo
+bun install
+bun demo.ts
+```
+
+Mainnet is only read. The fork, and everything done to it, stays on your machine. Only `Transfer`
+works after the swap, so other token instructions fail on the fork.
 
 ## Reference programs
 
@@ -66,5 +82,6 @@ wrapped SOL with too few lamports, and a multisig listing more than 11 signers.
 [solana-program/token](https://github.com/solana-program/token) (Apache-2.0):
 
 - `p_token_mainnet.so`: dumped from mainnet on 2026-12-23 with
-  `solana program dump TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`
+  `solana program dump TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`. Identical to the
+  `p-token@v1.0.0` release.
 - `spl_token_3.5.0.so`: the copy bundled with the `litesvm` 0.13.1 crate

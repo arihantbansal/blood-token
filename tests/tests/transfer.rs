@@ -67,6 +67,18 @@ fn multisig_needs_enough_signatures() {
     assert_eq!(agree(&one.with_signer(key(42), true)).result, Ok(()));
 }
 
+/// Tokens can't be created from an account that only looks like a token account.
+#[test]
+fn refuses_counterfeit_accounts() {
+    for amount in [0, 1] {
+        for fake in [0, 1] {
+            let mut case = Case::new(&tokens(10), &tokens(0), key(OWNER), amount);
+            case.accounts[fake].1.owner = key(77);
+            assert!(agree(&case).result.is_err(), "account {fake}, amount {amount}");
+        }
+    }
+}
+
 /// p-token honours these too; the original program treats them as ordinary wallets.
 #[test]
 fn token_2022_multisig_needs_enough_signatures() {
@@ -132,7 +144,8 @@ impl Random {
     }
 
     /// Small values and few keys, so that the interesting coincidences happen often.
-    fn case(&mut self) -> Case {
+    /// Also says whether an account was corrupted.
+    fn case(&mut self) -> (Case, bool) {
         let (mut source, destination) = (self.token(), self.token());
         if self.one_in(20) {
             source.owner = key(10 + self.below(2) as u8);
@@ -171,6 +184,16 @@ impl Random {
                 *byte ^= 1;
             }
         }
+        // Any byte at all, to reach states no token program would write.
+        let corrupt = self.one_in(4);
+        if corrupt {
+            let account = self.below(case.accounts.len().min(3) as u64) as usize;
+            let data = &mut case.accounts[account].1.data;
+            if !data.is_empty() {
+                let i = self.below(data.len() as u64) as usize;
+                data[i] = self.below(256) as u8;
+            }
+        }
         if self.one_in(8) {
             case.metas[1] = case.metas[0].clone();
         }
@@ -196,8 +219,15 @@ impl Random {
                 meta.is_writable = false;
             }
         }
-        case
+        (case, corrupt)
     }
+}
+
+/// The corrupt states where Blood refuses a transfer that p-token crashes on or lets through.
+fn is_stricter(case: &Case, ours: &Outcome) -> bool {
+    let overflows = ours.result == Err(Custom(14));
+    let too_many_signers = case.accounts.get(2).is_some_and(|(_, a)| a.data.len() == 355 && a.data[1] > 11);
+    overflows || (too_many_signers && ours.result == Err(InvalidAccountData))
 }
 
 #[test]
@@ -212,20 +242,24 @@ fn random_transfers_match_both_references() {
                     let (blood, p_token, spl_token) = (load(BLOOD), load(P_TOKEN), load(SPL_TOKEN));
                     let mut seen: BTreeMap<String, u64> = BTreeMap::new();
                     for seed in (thread..cases).step_by(THREADS as usize) {
-                        let case = Random(seed << 20).case();
+                        let (case, corrupt) = Random(seed << 20).case();
                         let ours = case.run(&blood);
                         let (p_token, spl_token) = (case.run(&p_token), case.run(&spl_token));
-                        assert_eq!(ours.result, p_token.result, "seed {seed}: result\n{case:#?}");
-                        assert_eq!(ours.accounts, p_token.accounts, "seed {seed}: accounts\n{case:#?}");
-                        if ours.result != spl_token.result {
+                        if ours.result == p_token.result {
+                            assert_eq!(ours.accounts, p_token.accounts, "seed {seed}: accounts\n{case:#?}");
+                        } else {
+                            assert!(is_stricter(&case, &ours), "seed {seed}: {:?} here, {:?} in p-token\n{case:#?}", ours.result, p_token.result);
+                        }
+                        if ours.result == spl_token.result {
+                            assert_eq!(ours.accounts, spl_token.accounts, "seed {seed}: accounts\n{case:#?}");
+                        } else {
                             // The original rewrites both accounts even when nothing moves, so moving
                             // zero can fail there on accounts the newer programs never write. It also
-                            // doesn't know Token-2022's multisigs.
+                            // doesn't know Token-2022's multisigs, and reads some corrupt bytes
+                            // that p-token ignores.
                             let moves_nothing = case.data[1..9] == [0; 8];
                             let token_2022 = case.accounts.get(2).is_some_and(|(_, a)| a.owner == TOKEN_2022);
-                            assert!(moves_nothing || token_2022, "seed {seed}: SPL Token gave {:?}\n{case:#?}", spl_token.result);
-                        } else {
-                            assert_eq!(ours.accounts, spl_token.accounts, "seed {seed}: accounts\n{case:#?}");
+                            assert!(corrupt || moves_nothing || token_2022, "seed {seed}: SPL Token gave {:?}\n{case:#?}", spl_token.result);
                         }
                         *seen.entry(format!("{:?}", ours.result)).or_default() += 1;
                     }

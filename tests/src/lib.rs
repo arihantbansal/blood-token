@@ -19,6 +19,8 @@ pub fn load(path: &str) -> Mollusk {
     let path = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
     let elf = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}; run `python3 sbf/build.py` first"));
     let mut vm = Mollusk::default();
+    // Corrupted accounts can end below the minimum balance. Compare the programs anyway.
+    vm.config.rent_exempt_checks = false;
     vm.add_program_with_loader_and_elf(&TOKEN_PROGRAM, &LOADER_V3, &elf);
     vm
 }
