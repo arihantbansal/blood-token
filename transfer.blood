@@ -1,0 +1,172 @@
+/// SPL Token's `Transfer` instruction, with the same accounts, checks and error codes as the
+/// token program on mainnet.
+namespace blood_token;
+
+const TRANSFER: u8 = 3
+
+const TOKEN_LEN: u64 = 165
+const MINT: u64 = 0
+const OWNER: u64 = 32
+const AMOUNT: u64 = 64
+const DELEGATE_SET: u64 = 72
+const DELEGATE: u64 = 76
+const STATE: u64 = 108
+const IS_NATIVE: u64 = 109
+const DELEGATED_AMOUNT: u64 = 121
+
+const UNINITIALIZED: u8 = 0
+const ACTIVE: u8 = 1
+const FROZEN: u8 = 2
+
+const MULTISIG_LEN: u64 = 355
+const MAX_SIGNERS: u64 = 11
+const MULTISIG_KEYS: u64 = 3
+
+@derive(Copy, Eq)
+pub enum Fault {
+    InsufficientFunds
+    MintMismatch
+    OwnerMismatch
+    InvalidInstruction
+    Overflow
+    AccountFrozen
+    InvalidAccountData
+    IncorrectProgram
+    MissingSignature
+    Uninitialized
+    NotEnoughAccounts
+}
+
+/// The number Solana reports: the token program's own errors are small, the built-in ones sit in
+/// the high 32 bits.
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .InsufficientFunds => 1
+        .MintMismatch => 3
+        .OwnerMismatch => 4
+        .InvalidInstruction => 12
+        .Overflow => 14
+        .AccountFrozen => 17
+        .InvalidAccountData => 4 << 32
+        .IncorrectProgram => 7 << 32
+        .MissingSignature => 8 << 32
+        .Uninitialized => 10 << 32
+        .NotEnoughAccounts => 11 << 32
+    }
+}
+
+@inline(always)
+priv fn is_active(a: Account) -> bool needs { std.Unsafe } {
+    a.data_len() == TOKEN_LEN && a.byte(STATE) == ACTIVE
+}
+
+/// Why a pair of accounts that aren't both active can't be used.
+@inline(never)
+priv fn inactive_fault(source: Account, destination: Account) -> Fault needs { std.Unsafe } {
+    for a in [source, destination] {
+        if a.data_len() != TOKEN_LEN || a.byte(STATE) > FROZEN { return .InvalidAccountData }
+        if a.byte(STATE) == UNINITIALIZED { return .Uninitialized }
+    }
+    .AccountFrozen
+}
+
+@inline(never)
+priv fn check_multisig(input: u64, multisig: Account) needs { std.Unsafe } fails { Fault } {
+    if multisig.byte(2) > 1 { fail .InvalidAccountData }
+    if multisig.byte(2) == 0 { fail .Uninitialized }
+    let required = multisig.byte(0).to_u64()
+    let listed = std.num.min(multisig.byte(1).to_u64(), MAX_SIGNERS)
+    let found: u64 = 0
+    let matched: u64 = 0
+    for i in 3..account_count(input) {
+        let signer = account(input, i)
+        for k in 0..listed {
+            let bit: u64 = 1 << k
+            if matched & bit == 0 && signer.key().same(multisig.key_at(MULTISIG_KEYS + k * 32)) {
+                if !signer.is_signer() { fail .MissingSignature }
+                matched |= bit
+                found += 1
+            }
+        }
+    }
+    if found < required { fail .MissingSignature }
+}
+
+@inline(always)
+priv fn check_authority(input: u64, authority: Account, expected: Key, program: Key)
+    needs { std.Unsafe } fails { Fault } {
+    if !authority.key().same(expected) { fail .OwnerMismatch }
+    if authority.data_len() == MULTISIG_LEN && authority.owner().same(program) {
+        return check_multisig(input, authority)?
+    }
+    if !authority.is_signer() { fail .MissingSignature }
+}
+
+@inline(always)
+pub fn process(input: u64) needs { std.Unsafe } fails { Fault } {
+    if !is_common_layout(input, TOKEN_LEN) { return process_any(input)? }
+    let ix = common_instruction(input)
+    check_instruction(ix)?
+    transfer(input, common_accounts(input), ix)?
+}
+
+@inline(never)
+priv fn process_any(input: u64) needs { std.Unsafe } fails { Fault } {
+    let ix = any_instruction(input)
+    check_instruction(ix)?
+    if account_count(input) < 3 { fail .NotEnoughAccounts }
+    transfer(input, any_accounts(input), ix)?
+}
+
+@inline(always)
+priv fn check_instruction(ix: Instruction) fails { Fault } {
+    if ix.data_len < 9 || ix.tag != TRANSFER { fail .InvalidInstruction }
+}
+
+/// Compiled twice: for the common layout, where addresses are constants, and for any other.
+@inline(always)
+priv fn transfer(input: u64, accounts: Accounts, ix: Instruction) needs { std.Unsafe } fails { Fault } {
+    let source = accounts.source
+    let destination = accounts.destination
+    let authority = accounts.authority
+    let amount = ix.amount
+    let to_self = source == destination
+
+    if !(is_active(source) && is_active(destination)) { fail inactive_fault(source, destination) }
+    let balance = source.word(AMOUNT)
+    if balance < amount { fail .InsufficientFunds }
+    if !to_self && !source.key_at(MINT).same(destination.key_at(MINT)) { fail .MintMismatch }
+
+    if source.byte(DELEGATE_SET) == 1 && authority.key().same(source.key_at(DELEGATE)) {
+        check_authority(input, authority, source.key_at(DELEGATE), ix.program)?
+        let allowance = source.word(DELEGATED_AMOUNT)
+        if allowance < amount { fail .InsufficientFunds }
+        if !to_self {
+            source.set_word(DELEGATED_AMOUNT, allowance - amount)
+            if allowance == amount { source.set_byte(DELEGATE_SET, 0) }
+        }
+    } else {
+        check_authority(input, authority, source.key_at(OWNER), ix.program)?
+    }
+
+    if to_self || amount == 0 {
+        // Nothing is written, so the runtime won't check that this program owns the accounts.
+        if !source.owner().same(ix.program) || !destination.owner().same(ix.program) { fail .IncorrectProgram }
+        return
+    }
+
+    source.set_word(AMOUNT, balance - amount)
+    destination.set_word(AMOUNT, add(destination.word(AMOUNT), amount)?)
+    if source.byte(IS_NATIVE) == 1 {
+        let lamports = source.lamports()
+        if lamports < amount { fail .Overflow }
+        source.set_lamports(lamports - amount)
+        destination.set_lamports(add(destination.lamports(), amount)?)
+    }
+}
+
+@inline(always)
+priv fn add(a: u64, b: u64) -> u64 fails { Fault } {
+    if b > std.u64.MAX - a { fail .Overflow }
+    a + b
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "blood_token"
+    version: "0.1.0"
+    entry: "blood_token.main"
+    ffi: Ffi { symbols: ["entrypoint"] }
+}

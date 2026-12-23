@@ -1,0 +1,16 @@
+namespace blood_token;
+
+/// Called by the Solana VM with the address of the serialized accounts and instruction.
+/// Returns 0 for success.
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        try {
+            process(input)?
+            0
+        } catch { fault => fault.code() }
+    }
+}
+
+/// Solana never runs this. Blood compiles only what `main` reaches, so it has to mention the entrypoint.
+pub fn main() { if std.perf.now_ns() == 0 { let _ = entrypoint(0) } }
